@@ -1,0 +1,33 @@
+---
+platform: linux
+
+image_resource:
+  type: registry-image
+  source:
+    repository: maven
+    tag: 3.9.4-openjdk-21
+
+inputs:
+  - name: springboot-repo
+
+outputs:
+  - name: test-results
+
+run:
+  path: sh
+  args:
+    - -exc
+    - |
+      cd springboot-repo
+      
+      echo "Running unit tests..."
+      mvn clean test
+      
+      echo "Generating test reports..."
+      mvn surefire-report:report
+      
+      # Copy test results to output
+      cp -r target/surefire-reports ../test-results/
+      cp -r target/site ../test-results/ || true
+      
+      echo "Test execution completed successfully"

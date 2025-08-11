@@ -1,0 +1,55 @@
+---
+platform: linux
+
+image_resource:
+  type: registry-image
+  source:
+    repository: vito/oci-build-task
+
+inputs:
+  - name: springboot-repo
+  - name: version
+
+outputs:
+  - name: image
+
+params:
+  CONTEXT: springboot-repo
+  DOCKERFILE: springboot-repo/Dockerfile
+
+run:
+  path: build
+  args:
+    - -exc
+    - |
+      VERSION=$(cat version/version)
+      echo "Building Docker image for version: $VERSION"
+      
+      # Build Docker image
+      cd springboot-repo
+      
+      # Create build context
+      echo "Preparing build context..."
+      ls -la
+      
+      # Build the Docker image
+      docker build \
+        --tag springboot-rest-api:$VERSION \
+        --tag springboot-rest-api:latest \
+        --label "version=$VERSION" \
+        --label "build-date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        --label "git-commit=$(git rev-parse HEAD || echo 'unknown')" \
+        .
+      
+      # Save image to tar file for output
+      docker save springboot-rest-api:$VERSION -o ../image/image.tar
+      
+      # Create image metadata
+      echo "springboot-rest-api:$VERSION" > ../image/repository
+      echo "$VERSION" > ../image/tag
+      
+      echo "Docker image built and saved successfully"
+      echo "Image: springboot-rest-api:$VERSION"
+      
+      # Show image details
+      docker images | grep springboot-rest-api

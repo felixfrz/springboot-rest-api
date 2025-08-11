@@ -1,0 +1,95 @@
+---
+platform: linux
+
+image_resource:
+  type: registry-image
+  source:
+    repository: alpine/git
+    tag: latest
+
+inputs:
+  - name: springboot-repo
+  - name: version
+  - name: docker-registry
+
+params:
+  STAGING_HOST: staging.example.com
+  STAGING_USER: deploy
+  STAGING_KEY: ""
+
+run:
+  path: sh
+  args:
+    - -exc
+    - |
+      # Install required tools
+      apk add --no-cache openssh-client docker-cli curl
+      
+      VERSION=$(cat version/version)
+      echo "Deploying version $VERSION to staging environment"
+      
+      # Setup SSH
+      mkdir -p ~/.ssh
+      echo "$STAGING_KEY" > ~/.ssh/id_rsa
+      chmod 600 ~/.ssh/id_rsa
+      ssh-keyscan -H $STAGING_HOST >> ~/.ssh/known_hosts
+      
+      # Load Docker image
+      docker load -i docker-registry/image.tar
+      
+      # Create deployment script
+      cat > deploy-script.sh << 'EOF'
+      #!/bin/bash
+      set -e
+      
+      VERSION=$1
+      STAGING_HOST=$2
+      STAGING_USER=$3
+      
+      echo "Starting deployment to staging..."
+      
+      # Copy docker-compose and configuration files
+      scp -o StrictHostKeyChecking=no springboot-repo/docker-compose.yml $STAGING_USER@$STAGING_HOST:/opt/app/
+      scp -o StrictHostKeyChecking=no springboot-repo/sonar-project.properties $STAGING_USER@$STAGING_HOST:/opt/app/
+      
+      # Deploy application
+      ssh -o StrictHostKeyChecking=no $STAGING_USER@$STAGING_HOST << REMOTE_EOF
+      cd /opt/app
+      
+      # Stop existing containers
+      docker-compose down || true
+      
+      # Pull new image
+      docker pull springboot-rest-api:$VERSION || true
+      
+      # Update environment variables
+      export IMAGE_TAG=$VERSION
+      export SPRING_PROFILES_ACTIVE=staging
+      
+      # Start services
+      docker-compose up -d
+      
+      # Wait for application to be ready
+      echo "Waiting for application to start..."
+      for i in {1..30}; do
+        if curl -f http://localhost:8080/actuator/health; then
+          echo "Application is ready!"
+          break
+        fi
+        echo "Waiting... (\$i/30)"
+        sleep 10
+      done
+      
+      # Run smoke tests
+      echo "Running smoke tests..."
+      curl -f http://localhost:8080/students || exit 1
+      curl -f http://localhost:8080/students/student || exit 1
+      
+      echo "Staging deployment completed successfully!"
+      REMOTE_EOF
+      EOF
+      
+      chmod +x deploy-script.sh
+      ./deploy-script.sh $VERSION $STAGING_HOST $STAGING_USER
+      
+      echo "Staging deployment completed successfully!"

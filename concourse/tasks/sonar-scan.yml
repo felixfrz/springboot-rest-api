@@ -1,0 +1,61 @@
+---
+platform: linux
+
+image_resource:
+  type: registry-image
+  source:
+    repository: maven
+    tag: 3.9.4-openjdk-21
+
+inputs:
+  - name: springboot-repo
+
+params:
+  SONAR_HOST_URL: http://sonarqube:9000
+  SONAR_LOGIN: admin
+  SONAR_PASSWORD: admin
+
+run:
+  path: sh
+  args:
+    - -exc
+    - |
+      cd springboot-repo
+      
+      echo "Installing SonarQube Scanner..."
+      
+      # Download and install SonarQube Scanner
+      wget -q https://binaries.sonarsource.com/Distribution/sonar-scanner-cli/sonar-scanner-cli-4.8.0.2856-linux.zip
+      unzip -q sonar-scanner-cli-4.8.0.2856-linux.zip
+      export PATH=$PATH:$(pwd)/sonar-scanner-4.8.0.2856-linux/bin
+      
+      echo "Running tests with coverage..."
+      mvn clean test jacoco:report
+      
+      echo "Running SonarQube analysis..."
+      
+      # Run SonarQube analysis with Maven plugin
+      mvn sonar:sonar \
+        -Dsonar.host.url=$SONAR_HOST_URL \
+        -Dsonar.login=$SONAR_LOGIN \
+        -Dsonar.password=$SONAR_PASSWORD \
+        -Dsonar.projectKey=com.felixfrz:springboot-rest-api \
+        -Dsonar.projectName="Spring Boot REST API" \
+        -Dsonar.projectVersion=1.0.0 \
+        -Dsonar.sources=src/main/java \
+        -Dsonar.tests=src/test/java \
+        -Dsonar.java.binaries=target/classes \
+        -Dsonar.java.test.binaries=target/test-classes \
+        -Dsonar.coverage.jacoco.xmlReportPaths=target/site/jacoco/jacoco.xml \
+        -Dsonar.java.coveragePlugin=jacoco \
+        -Dsonar.qualitygate.wait=true
+      
+      echo "SonarQube analysis completed successfully"
+      
+      # Check if quality gate passed
+      if [ $? -eq 0 ]; then
+        echo "Quality gate PASSED"
+      else
+        echo "Quality gate FAILED"
+        exit 1
+      fi

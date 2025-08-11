@@ -1,0 +1,155 @@
+---
+platform: linux
+
+image_resource:
+  type: registry-image
+  source:
+    repository: alpine/git
+    tag: latest
+
+inputs:
+  - name: springboot-repo
+  - name: version
+  - name: docker-registry
+
+params:
+  PRODUCTION_HOST: production.example.com
+  PRODUCTION_USER: deploy
+  PRODUCTION_KEY: ""
+
+run:
+  path: sh
+  args:
+    - -exc
+    - |
+      # Install required tools
+      apk add --no-cache openssh-client docker-cli curl
+      
+      VERSION=$(cat version/version)
+      echo "Deploying version $VERSION to production environment"
+      
+      # Setup SSH
+      mkdir -p ~/.ssh
+      echo "$PRODUCTION_KEY" > ~/.ssh/id_rsa
+      chmod 600 ~/.ssh/id_rsa
+      ssh-keyscan -H $PRODUCTION_HOST >> ~/.ssh/known_hosts
+      
+      # Load Docker image
+      docker load -i docker-registry/image.tar
+      
+      # Create production deployment script with rollback capability
+      cat > deploy-production.sh << 'EOF'
+      #!/bin/bash
+      set -e
+      
+      VERSION=$1
+      PRODUCTION_HOST=$2
+      PRODUCTION_USER=$3
+      
+      echo "Starting PRODUCTION deployment for version $VERSION..."
+      echo "WARNING: This is a PRODUCTION deployment!"
+      
+      # Copy configuration files
+      scp -o StrictHostKeyChecking=no springboot-repo/docker-compose.yml $PRODUCTION_USER@$PRODUCTION_HOST:/opt/app/
+      scp -o StrictHostKeyChecking=no springboot-repo/sonar-project.properties $PRODUCTION_USER@$PRODUCTION_HOST:/opt/app/
+      
+      # Deploy to production with blue-green strategy
+      ssh -o StrictHostKeyChecking=no $PRODUCTION_USER@$PRODUCTION_HOST << REMOTE_EOF
+      cd /opt/app
+      
+      # Backup current version for rollback
+      CURRENT_VERSION=\$(docker ps --format "table {{.Image}}" | grep springboot-rest-api | head -1 | cut -d':' -f2 || echo "none")
+      echo "Current version: \$CURRENT_VERSION"
+      echo "New version: $VERSION"
+      
+      # Create backup of current state
+      if [ "\$CURRENT_VERSION" != "none" ]; then
+        echo "Creating backup of current deployment..."
+        cp docker-compose.yml docker-compose.yml.backup
+      fi
+      
+      # Health check function
+      health_check() {
+        local max_attempts=30
+        local attempt=1
+        
+        while [ \$attempt -le \$max_attempts ]; do
+          if curl -f -s http://localhost:8080/actuator/health > /dev/null 2>&1; then
+            echo "Health check passed (attempt \$attempt/\$max_attempts)"
+            return 0
+          fi
+          echo "Health check failed, retrying... (\$attempt/\$max_attempts)"
+          sleep 10
+          attempt=\$((attempt + 1))
+        done
+        
+        echo "Health check failed after \$max_attempts attempts"
+        return 1
+      }
+      
+      # Stop current containers gracefully
+      echo "Stopping current containers..."
+      docker-compose down --timeout 30 || true
+      
+      # Update environment variables
+      export IMAGE_TAG=$VERSION
+      export SPRING_PROFILES_ACTIVE=production
+      
+      # Start new version
+      echo "Starting new version..."
+      docker-compose up -d
+      
+      # Wait for application startup
+      echo "Waiting for application to start..."
+      sleep 20
+      
+      # Perform health check
+      if health_check; then
+        echo "Application started successfully!"
+        
+        # Run comprehensive smoke tests
+        echo "Running production smoke tests..."
+        
+        # Test endpoints
+        curl -f http://localhost:8080/students || { echo "Students endpoint failed"; exit 1; }
+        curl -f http://localhost:8080/students/student || { echo "Student endpoint failed"; exit 1; }
+        curl -f http://localhost:8080/actuator/health || { echo "Health endpoint failed"; exit 1; }
+        
+        echo "All smoke tests passed!"
+        
+        # Cleanup old images (keep last 3 versions)
+        echo "Cleaning up old Docker images..."
+        docker images springboot-rest-api --format "table {{.Tag}}" | tail -n +2 | tail -n +4 | xargs -r docker rmi springboot-rest-api: || true
+        
+        echo "PRODUCTION deployment completed successfully!"
+        
+      else
+        echo "PRODUCTION deployment failed! Rolling back..."
+        
+        # Rollback to previous version
+        if [ "\$CURRENT_VERSION" != "none" ]; then
+          echo "Rolling back to version: \$CURRENT_VERSION"
+          cp docker-compose.yml.backup docker-compose.yml
+          export IMAGE_TAG=\$CURRENT_VERSION
+          docker-compose up -d
+          
+          # Verify rollback
+          if health_check; then
+            echo "Rollback successful!"
+            exit 1
+          else
+            echo "Rollback failed! Manual intervention required!"
+            exit 1
+          fi
+        else
+          echo "No previous version to rollback to!"
+          exit 1
+        fi
+      fi
+      REMOTE_EOF
+      EOF
+      
+      chmod +x deploy-production.sh
+      ./deploy-production.sh $VERSION $PRODUCTION_HOST $PRODUCTION_USER
+      
+      echo "Production deployment completed successfully!"

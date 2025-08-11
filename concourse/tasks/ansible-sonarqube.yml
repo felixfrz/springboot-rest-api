@@ -1,0 +1,105 @@
+---
+platform: linux
+
+image_resource:
+  type: registry-image
+  source:
+    repository: cytopia/ansible
+    tag: latest-tools
+
+inputs:
+  - name: springboot-repo
+
+params:
+  ANSIBLE_VAULT_PASSWORD: ""
+  SONAR_HOSTS: "sonarqube_servers"
+
+run:
+  path: sh
+  args:
+    - -exc
+    - |
+      cd springboot-repo
+      
+      echo "Setting up Ansible environment..."
+      
+      # Install additional tools
+      apk add --no-cache openssh-client sshpass
+      
+      # Setup Ansible vault password
+      if [ -n "$ANSIBLE_VAULT_PASSWORD" ]; then
+        echo "$ANSIBLE_VAULT_PASSWORD" > ansible/.vault_password
+        export ANSIBLE_VAULT_PASSWORD_FILE=ansible/.vault_password
+      fi
+      
+      # Setup SSH agent and keys if provided
+      if [ -n "$SSH_PRIVATE_KEY" ]; then
+        mkdir -p ~/.ssh
+        echo "$SSH_PRIVATE_KEY" > ~/.ssh/id_rsa
+        chmod 600 ~/.ssh/id_rsa
+        eval $(ssh-agent)
+        ssh-add ~/.ssh/id_rsa
+      fi
+      
+      echo "Running Ansible playbook for SonarQube setup..."
+      
+      # Change to ansible directory
+      cd ansible
+      
+      # Check Ansible configuration
+      echo "Ansible version:"
+      ansible --version
+      
+      echo "Checking inventory..."
+      ansible-inventory --list
+      
+      echo "Testing connectivity to hosts..."
+      ansible $SONAR_HOSTS -m ping || echo "Some hosts may not be reachable"
+      
+      # Run the SonarQube setup playbook
+      echo "Deploying SonarQube infrastructure..."
+      ansible-playbook \
+        -i inventory/hosts.yml \
+        playbooks/sonarqube-setup.yml \
+        --limit=$SONAR_HOSTS \
+        --become \
+        --verbose
+      
+      echo "Verifying SonarQube deployment..."
+      
+      # Wait for SonarQube to be accessible
+      for host in $(ansible $SONAR_HOSTS --list-hosts | grep -v "hosts" | xargs); do
+        echo "Checking SonarQube on host: $host"
+        
+        # Extract IP from inventory
+        HOST_IP=$(ansible-inventory --host $host | grep -o '"ansible_host": "[^"]*' | cut -d'"' -f4)
+        
+        if [ -n "$HOST_IP" ]; then
+          echo "Testing SonarQube accessibility on $HOST_IP:9000..."
+          
+          # Wait up to 5 minutes for SonarQube to be ready
+          for i in {1..30}; do
+            if curl -f -s "http://$HOST_IP:9000/api/system/status" > /dev/null 2>&1; then
+              echo "SonarQube is accessible on $HOST_IP:9000"
+              break
+            fi
+            echo "Waiting for SonarQube to be ready... ($i/30)"
+            sleep 10
+          done
+          
+          # Get SonarQube status
+          echo "SonarQube status on $HOST_IP:"
+          curl -s "http://$HOST_IP:9000/api/system/status" || echo "Failed to get status"
+        else
+          echo "Could not determine IP for host: $host"
+        fi
+      done
+      
+      echo "SonarQube infrastructure deployment completed!"
+      
+      # Generate deployment summary
+      echo "=== Deployment Summary ==="
+      echo "Playbook: sonarqube-setup.yml"
+      echo "Target hosts: $SONAR_HOSTS"
+      echo "Deployment time: $(date)"
+      echo "=========================="

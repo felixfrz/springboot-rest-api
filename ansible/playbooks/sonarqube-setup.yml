@@ -1,0 +1,124 @@
+---
+- name: SonarQube Setup with Docker
+  hosts: sonarqube_servers
+  become: yes
+  vars:
+    sonar_version: "community"
+    postgres_version: "15-alpine"
+    sonar_db_name: "sonar"
+    sonar_db_user: "sonar"
+    sonar_db_password: "sonar"
+    sonar_port: 9000
+    postgres_port: 5432
+
+  tasks:
+    - name: Update system packages
+      apt:
+        update_cache: yes
+        upgrade: dist
+      when: ansible_os_family == "Debian"
+
+    - name: Install required packages
+      apt:
+        name:
+          - docker.io
+          - docker-compose
+          - curl
+          - git
+          - python3-pip
+        state: present
+      when: ansible_os_family == "Debian"
+
+    - name: Install Docker Python library
+      pip:
+        name:
+          - docker
+          - docker-compose
+
+    - name: Start and enable Docker service
+      systemd:
+        name: docker
+        state: started
+        enabled: yes
+
+    - name: Add user to docker group
+      user:
+        name: "{{ ansible_user }}"
+        groups: docker
+        append: yes
+
+    - name: Create SonarQube directory
+      file:
+        path: /opt/sonarqube
+        state: directory
+        mode: '0755'
+
+    - name: Set kernel parameters for SonarQube
+      sysctl:
+        name: "{{ item.name }}"
+        value: "{{ item.value }}"
+        state: present
+        sysctl_set: yes
+        reload: yes
+      loop:
+        - { name: 'vm.max_map_count', value: '524288' }
+        - { name: 'fs.file-max', value: '131072' }
+
+    - name: Set ulimits for SonarQube
+      pam_limits:
+        domain: '*'
+        limit_type: "{{ item.type }}"
+        limit_item: "{{ item.item }}"
+        value: "{{ item.value }}"
+      loop:
+        - { type: 'soft', item: 'nofile', value: '131072' }
+        - { type: 'hard', item: 'nofile', value: '131072' }
+        - { type: 'soft', item: 'nproc', value: '8192' }
+        - { type: 'hard', item: 'nproc', value: '8192' }
+
+    - name: Create docker-compose file for SonarQube
+      template:
+        src: docker-compose-sonar.yml.j2
+        dest: /opt/sonarqube/docker-compose.yml
+        mode: '0644'
+
+    - name: Create SonarQube data directories
+      file:
+        path: "{{ item }}"
+        state: directory
+        mode: '0755'
+        owner: 999
+        group: 999
+      loop:
+        - /opt/sonarqube/data
+        - /opt/sonarqube/logs
+        - /opt/sonarqube/extensions
+
+    - name: Start SonarQube with Docker Compose
+      docker_compose:
+        project_src: /opt/sonarqube
+        state: present
+        pull: yes
+
+    - name: Wait for SonarQube to start
+      uri:
+        url: "http://localhost:{{ sonar_port }}/api/system/status"
+        method: GET
+        status_code: 200
+      register: result
+      until: result.status == 200
+      retries: 30
+      delay: 10
+
+    - name: Display SonarQube access information
+      debug:
+        msg: 
+          - "SonarQube is running at: http://{{ ansible_default_ipv4.address }}:{{ sonar_port }}"
+          - "Default credentials: admin/admin"
+          - "Please change default password after first login"
+
+  handlers:
+    - name: restart docker
+      systemd:
+        name: docker
+        state: restarted

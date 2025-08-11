@@ -1,0 +1,144 @@
+---
+resource_types:
+  - name: sonar-runner
+    type: docker-image
+    source:
+      repository: cathive/concourse-sonarqube-resource
+      tag: latest
+
+resources:
+  - name: springboot-repo
+    type: git
+    source:
+      uri: https://github.com/((github-username))/((github-repo-name))
+      branch: main
+      private_key: ((github-private-key))
+
+  - name: docker-registry
+    type: registry-image
+    source:
+      repository: ((docker-registry))/springboot-rest-api
+      username: ((docker-username))
+      password: ((docker-password))
+
+  - name: sonarqube
+    type: sonar-runner
+    source:
+      host_url: ((sonar-host-url))
+      login: ((sonar-login))
+      password: ((sonar-password))
+
+  - name: version
+    type: semver
+    source:
+      driver: git
+      uri: https://github.com/((github-username))/((github-repo-name))
+      branch: version
+      file: version
+      private_key: ((github-private-key))
+
+jobs:
+  - name: test-and-build
+    public: true
+    plan:
+      - get: springboot-repo
+        trigger: true
+      - get: version
+        params: {bump: patch}
+      - task: run-tests
+        file: springboot-repo/concourse/tasks/test.yml
+      - task: build-app
+        file: springboot-repo/concourse/tasks/build.yml
+      - put: version
+        params: {file: version/version}
+
+  - name: sonarqube-analysis
+    public: true
+    plan:
+      - get: springboot-repo
+        trigger: true
+        passed: [test-and-build]
+      - get: version
+        passed: [test-and-build]
+      - task: sonar-scan
+        file: springboot-repo/concourse/tasks/sonar-scan.yml
+      - put: sonarqube
+        params:
+          project_path: springboot-repo
+          project_key: com.felixfrz:springboot-rest-api
+          sources: src/main/java
+          tests: src/test/java
+          binaries: target/classes
+
+  - name: build-docker-image
+    public: true
+    plan:
+      - get: springboot-repo
+        trigger: true
+        passed: [sonarqube-analysis]
+      - get: version
+        passed: [sonarqube-analysis]
+      - task: build-docker-image
+        file: springboot-repo/concourse/tasks/docker-build.yml
+      - put: docker-registry
+        params:
+          image: image/image.tar
+          additional_tags: version/version
+
+  - name: deploy-staging
+    public: true
+    plan:
+      - get: springboot-repo
+        trigger: true
+        passed: [build-docker-image]
+      - get: version
+        passed: [build-docker-image]
+      - get: docker-registry
+        passed: [build-docker-image]
+      - task: deploy-to-staging
+        file: springboot-repo/concourse/tasks/deploy-staging.yml
+        params:
+          STAGING_HOST: ((staging-host))
+          STAGING_USER: ((staging-user))
+          STAGING_KEY: ((staging-ssh-key))
+
+  - name: deploy-production
+    public: true
+    plan:
+      - get: springboot-repo
+        trigger: false
+        passed: [deploy-staging]
+      - get: version
+        passed: [deploy-staging]
+      - get: docker-registry
+        passed: [deploy-staging]
+      - task: deploy-to-production
+        file: springboot-repo/concourse/tasks/deploy-production.yml
+        params:
+          PRODUCTION_HOST: ((production-host))
+          PRODUCTION_USER: ((production-user))
+          PRODUCTION_KEY: ((production-ssh-key))
+
+  - name: setup-sonarqube
+    public: true
+    plan:
+      - get: springboot-repo
+        trigger: false
+      - task: run-ansible-sonarqube
+        file: springboot-repo/concourse/tasks/ansible-sonarqube.yml
+        params:
+          ANSIBLE_VAULT_PASSWORD: ((ansible-vault-password))
+          SONAR_HOSTS: ((sonar-hosts))
+
+groups:
+  - name: main
+    jobs:
+      - test-and-build
+      - sonarqube-analysis
+      - build-docker-image
+      - deploy-staging
+      - deploy-production
+      
+  - name: infrastructure
+    jobs:
+      - setup-sonarqube

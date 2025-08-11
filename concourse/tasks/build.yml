@@ -1,0 +1,47 @@
+---
+platform: linux
+
+image_resource:
+  type: registry-image
+  source:
+    repository: maven
+    tag: 3.9.4-openjdk-21
+
+inputs:
+  - name: springboot-repo
+  - name: version
+
+outputs:
+  - name: build-artifacts
+
+run:
+  path: sh
+  args:
+    - -exc
+    - |
+      cd springboot-repo
+      
+      # Set version from version resource
+      VERSION=$(cat ../version/version)
+      echo "Building version: $VERSION"
+      
+      # Update pom.xml version
+      mvn versions:set -DnewVersion=$VERSION
+      
+      echo "Compiling application..."
+      mvn clean compile
+      
+      echo "Packaging application..."
+      mvn package -DskipTests
+      
+      # Copy build artifacts to output
+      cp target/*.jar ../build-artifacts/
+      cp pom.xml ../build-artifacts/
+      
+      # Create build info
+      echo "Version: $VERSION" > ../build-artifacts/build-info.txt
+      echo "Build Date: $(date)" >> ../build-artifacts/build-info.txt
+      echo "Git Commit: $(git rev-parse HEAD)" >> ../build-artifacts/build-info.txt
+      
+      echo "Build completed successfully"
+      ls -la ../build-artifacts/
